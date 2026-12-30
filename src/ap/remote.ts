@@ -1,9 +1,11 @@
 /**
  * Remote actor resolution with signed GET requests and capability learning.
  *
- * Actor documents are cached in KV for five minutes and failures are
- * negatively cached briefly so an unreachable peer cannot cause repeated
- * outbound fetches on every inbound request.
+ * Actor documents are cached in two tiers: a per-isolate in-memory tier
+ * (positive 5 min, negative 60 s) so the hot verification path never touches
+ * KV, and a shared KV tier that keeps the document plus a 60-second
+ * negative-lookup marker so that *other* isolates stop re-fetching
+ * unreachable actors.
  */
 import {
 	ACTOR_CACHE_TTL_SECONDS,
@@ -45,12 +47,193 @@ export async function rememberCapability(
 	await setCapability(env.DB, origin, scope, profile, ttlSeconds);
 	capabilityWriteCache.set(key, { profile, at: now });
 }
+
+// ---------------------------------------------------------------------------
+// Two-tier actor cache
+// ---------------------------------------------------------------------------
+// L1 lives in this isolate: positive entries for 5 minutes, negative for
+// 60 seconds. The verification hot path re-resolves the same signer on nearly
+// every inbound request, and each of those lookups used to cost two KV
+// reads; with L1 the steady-state cost is a memory hit. A recycled isolate
+// re-warms from KV once, in a single bulk read of the document and the
+// negative marker.
+//
+// L2 (KV) keeps the shared document and a 60-second negative marker so that
+// *other* isolates stop re-fetching unreachable actors for a short window. KV
+// writes happen only when this isolate actually fetched a fresh document (or
+// observed a failure), never per request.
+//
+// L1 is byte-budgeted: a hostile document can be up to 2 MiB and the isolate
+// memory limit is 128 MiB, so expired and then oldest entries are evicted
+// when the budget would be exceeded.
+
+const ACTOR_CACHE_TTL_MS = ACTOR_CACHE_TTL_SECONDS * 1000;
+const ACTOR_FAILURE_TTL_MS = ACTOR_FAILURE_TTL_SECONDS * 1000;
+const ACTOR_REFRESH_THROTTLE_MS = ACTOR_CACHE_TTL_SECONDS * 1000;
+const ACTOR_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const ACTOR_FAILURE_CACHE_MAX_ENTRIES = 4096;
+
+const actorCache = new Map<string, { actor: RemoteActor; bytes: number; at: number }>();
+let actorCacheBytes = 0;
+/**
+ * URL → absolute expiry. An L1 failure entry suppresses refetches for 60 s
+ * (matching the legacy negative-cache window). The marker read in `lookupActor`
+ * warms L1 with the same 60 s window; if a new isolate comes up within that
+ * window it re-reads the KV marker (one KV op) and re-warms — the marker is
+ * what keeps *other* isolates from fetching.
+ */
+const actorFailureCache = new Map<string, number>();
+const refreshThrottle = new Map<string, number>();
+const inFlightActor = new Map<string, Promise<ActorResolution>>();
+
+function rememberActorSuccess(url: string, actor: RemoteActor): void {
+	const bytes = JSON.stringify(actor).length;
+	const now = Date.now();
+	const existing = actorCache.get(url);
+	if (existing) {
+		actorCache.delete(url);
+		actorCacheBytes -= existing.bytes;
+	}
+	if (actorCacheBytes + bytes > ACTOR_CACHE_MAX_BYTES) {
+		for (const [key, entry] of [...actorCache]) {
+			if (actorCacheBytes + bytes <= ACTOR_CACHE_MAX_BYTES) break;
+			if (now - entry.at <= ACTOR_CACHE_TTL_MS) continue;
+			actorCache.delete(key);
+			actorCacheBytes -= entry.bytes;
+		}
+		if (actorCacheBytes + bytes > ACTOR_CACHE_MAX_BYTES) {
+			for (const [key, entry] of [...actorCache]) {
+				if (actorCacheBytes + bytes <= ACTOR_CACHE_MAX_BYTES) break;
+				actorCache.delete(key);
+				actorCacheBytes -= entry.bytes;
+			}
+		}
+	}
+	actorCache.set(url, { actor, bytes, at: now });
+	actorCacheBytes += bytes;
+}
+
+/** Records a locally observed failure; suppresses refetches for 60 s. */
+function rememberActorFailure(url: string): void {
+	if (!actorFailureCache.has(url) && actorFailureCache.size >= ACTOR_FAILURE_CACHE_MAX_ENTRIES) actorFailureCache.clear();
+	actorFailureCache.set(url, Date.now() + ACTOR_FAILURE_TTL_MS);
+}
+
+/** True when the in-memory negative tier says this actor is unreachable. */
+function isActorFailureCached(url: string): boolean {
+	const until = actorFailureCache.get(url);
+	return until !== undefined && Date.now() < until;
+}
+/**
+ * Single bulk KV read of the shared document and the negative marker (one KV
+ * operation for both keys, one per isolate per cache window). The document is
+ * consulted first, matching the legacy warm-up order: a successfully cached
+ * document beats a later failure marker (stale-while-revalidate), so a
+ * transient fetch error does not invalidate an actor that was reachable
+ * moments ago.
+ */
+async function lookupActor(env: Env, url: string): Promise<{ actor: RemoteActor | null; marker: boolean }> {
+	const docKey = `actor:${url}`;
+	const failKey = `actor-fail:${url}`;
+	const values = await env.CACHE.get([docKey, failKey]).catch(() => null);
+	if (!values) return { actor: null, marker: false };
+	const raw = values.get(docKey);
+	let actor: RemoteActor | null = null;
+	if (raw) {
+		try {
+			const parsed = JSON.parse(raw) as RemoteActor;
+			actor = parsed && typeof parsed.id === 'string' ? parsed : null;
+		} catch {
+			actor = null;
+		}
+	}
+	if (actor) {
+		rememberActorSuccess(url, actor);
+		return { actor, marker: false };
+	}
+	// Document absent or invalid: consult the negative marker. A missing key
+	// reads null; an empty value is not a marker (the writer stores `'1'`).
+	const markerRaw = values.get(failKey);
+	const marker = markerRaw !== null && markerRaw !== '';
+	if (marker) rememberActorFailure(url);
+	return { actor: null, marker };
+}
+
+/**
+ * Coalesces concurrent non-force resolutions of the same actor URL inside one
+ * isolate so a burst of verifications for the same signer issues a single
+ * fetch (and a single KV write).
+ */
+function resolveOnce(url: string, job: () => Promise<ActorResolution>): Promise<ActorResolution> {
+	const pending = inFlightActor.get(url);
+	if (pending) return pending;
+	const promise = job().finally(() => {
+		if (inFlightActor.get(url) === promise) inFlightActor.delete(url);
+	});
+	inFlightActor.set(url, promise);
+	return promise;
+}
 import { hostOf, isPrivateHost, normalizeOrigin, parseHttpUrl, stripFragment } from '../utils/domains';
 import { discardBody, readTextBounded } from '../utils/http';
 import type { RemoteActor } from '../types';
 import type { RelayIdentity } from './identity';
 
 const MAX_REDIRECTS = 5;
+
+/**
+ * Raw remote actor fetch shared by the cache layer. Follows same-host
+ * redirects (the signature binding must hold), bounds the body and validates
+ * the id host. Returns the complete document plus the HTTP status so callers
+ * can distinguish a permanently removed actor (404/410) from a transient
+ * failure. `raw` is null when the document was unfetchable or failed
+ * validation; `status` is then 0 for network/redirect failures and 200 for a
+ * fetched-but-invalid document (matching the legacy contract).
+ */
+async function fetchActorDocument(
+	env: Env,
+	config: RelayConfig,
+	identity: RelayIdentity,
+	cleaned: string,
+): Promise<{ raw: Record<string, unknown> | null; status: number }> {
+	const invalid = (): { raw: Record<string, unknown> | null; status: number } => ({ raw: null, status: 200 });
+	let location: Response;
+	try {
+		({ response: location } = await signedFetch(env, config, identity, cleaned, { method: 'GET', scope: 'fetch' }));
+	} catch (error) {
+		console.warn('actor fetch failed', { host: hostOf(cleaned), error: error instanceof Error ? error.message : String(error) });
+		return { raw: null, status: 0 };
+	}
+	for (let hop = 0; hop < MAX_REDIRECTS && location.status >= 300 && location.status < 400; hop += 1) {
+		const target = location.headers.get('location');
+		await discardBody(location);
+		if (!target) return { raw: null, status: 0 };
+		let next: URL;
+		try {
+			next = new URL(target, cleaned);
+		} catch {
+			return { raw: null, status: 0 };
+		}
+		// A redirect must stay on the same host: the actor document host has to
+		// match the requested actor host for the signature binding to hold.
+		if (hostOf(next.toString()) !== hostOf(cleaned)) return { raw: null, status: 0 };
+		({ response: location } = await signedFetch(env, config, identity, next.toString(), { method: 'GET', scope: 'fetch' }));
+	}
+	if (!location.ok) {
+		console.warn('actor fetch rejected', { host: hostOf(cleaned), status: location.status });
+		await discardBody(location);
+		return { raw: null, status: location.status };
+	}
+	const text = await readTextBounded(location, MAX_REMOTE_DOCUMENT_BYTES);
+	if (text === null) return invalid();
+	let raw: Record<string, unknown>;
+	try {
+		raw = JSON.parse(text) as Record<string, unknown>;
+	} catch {
+		return invalid();
+	}
+	if (typeof raw.id !== 'string' || hostOf(raw.id) !== hostOf(cleaned)) return invalid();
+	return { raw, status: 200 };
+}
 
 export interface SignedFetchOptions {
 	method: 'GET' | 'POST';
@@ -258,78 +441,65 @@ export async function resolveRemoteActor(
 		};
 	}
 
-	const cacheKey = `actor:${cleaned}`;
-	const failureKey = `actor-fail:${cleaned}`;
+	const docKey = `actor:${cleaned}`;
+	const failKey = `actor-fail:${cleaned}`;
+
+	// Steady-state path: L1 hit, or an L1 warm-up miss that is answered by the
+	// single bulk KV read. Neither case fetches.
 	if (!options.forceRefresh) {
-		const cached = await env.CACHE.get<RemoteActor>(cacheKey, 'json');
-		if (cached) return { actor: withResolvedKey(cached, keyId), status: 200 };
-		if (await env.CACHE.get(failureKey)) return { actor: null, status: 0 };
+		const hit = actorCache.get(cleaned);
+		if (hit && Date.now() - hit.at <= ACTOR_CACHE_TTL_MS) return { actor: withResolvedKey(hit.actor, keyId), status: 200 };
+		if (isActorFailureCached(cleaned)) return { actor: null, status: 0 };
+		const found = await lookupActor(env, cleaned);
+		if (found.actor) return { actor: withResolvedKey(found.actor, keyId), status: 200 };
+		if (found.marker) return { actor: null, status: 0 };
 	}
 
-	let response: Response;
-	try {
-		({ response } = await signedFetch(env, config, identity, cleaned, { method: 'GET', scope: 'fetch' }));
-	} catch (error) {
-		console.warn('actor fetch failed', { host: hostOf(cleaned), error: error instanceof Error ? error.message : String(error) });
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: 0 };
-	}
-	if (!response.ok) {
-		console.warn('actor fetch rejected', { host: hostOf(cleaned), status: response.status });
-		await discardBody(response);
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: response.status };
-	}
-
-	let location = response;
-	for (let hop = 0; hop < MAX_REDIRECTS && location.status >= 300 && location.status < 400; hop += 1) {
-		const target = location.headers.get('location');
-		await discardBody(location);
-		if (!target) break;
-		let next: URL;
-		try {
-			next = new URL(target, cleaned);
-		} catch {
-			break;
+	// Cold path: fetch, coalescing concurrent resolutions of the same URL so a
+	// burst of verifications issues one network round trip and one KV write.
+	const recordFailure = async (failureStatus: number): Promise<ActorResolution> => {
+		rememberActorFailure(cleaned);
+		await env.CACHE.put(failKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS }).catch(() => undefined);
+		return { actor: null, status: failureStatus };
+	};
+	const storeActor = async (raw: Record<string, unknown>): Promise<ActorResolution> => {
+		const actor = toRemoteActor(raw, keyId);
+		if (!actor) {
+			// A fetched document without a usable signature key is recorded as
+			// unfetchable (status 200, matching the legacy contract) so peers do
+			// not retry it on every request.
+			return recordFailure(200);
 		}
-		// A redirect must stay on the same host: the actor document host has to
-		// match the requested actor host for the signature binding to hold.
-		if (hostOf(next.toString()) !== hostOf(cleaned)) {
-			await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-			return { actor: null, status: 0 };
-		}
-		({ response: location } = await signedFetch(env, config, identity, next.toString(), { method: 'GET', scope: 'fetch' }));
-	}
-	if (!location.ok) {
-		await discardBody(location);
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: location.status };
-	}
+		rememberActorSuccess(cleaned, actor);
+		await env.CACHE.put(docKey, JSON.stringify(actor), { expirationTtl: ACTOR_CACHE_TTL_SECONDS }).catch(() => undefined);
+		// No marker deletion needed here: a live document outranks a stale
+		// negative marker in `lookupActor` (stale-while-revalidate), and the
+		// marker's 60 s TTL always expires before the document's 5 min.
+		return { actor, status: 200 };
+	};
+	const job = async (): Promise<ActorResolution> => {
+		const { raw, status } = await fetchActorDocument(env, config, identity, cleaned);
+		if (raw) return storeActor(raw);
+		// Network / redirect failures report 0; a non-ok HTTP status is passed
+		// through so callers can tell a removed actor from a transient error.
+		return recordFailure(status === 0 ? 0 : status);
+	};
 
-	const text = await readTextBounded(location, MAX_REMOTE_DOCUMENT_BYTES);
-	if (text === null) {
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: 200 };
+	if (options.forceRefresh) {
+		// A forced refresh must observe a fresh document, not this isolate's
+		// warm entry, so it runs outside the coalesced job.
+		const { raw, status } = await fetchActorDocument(env, config, identity, cleaned);
+		if (raw) return storeActor(raw);
+		return recordFailure(status === 0 ? 0 : status);
 	}
-	let raw: Record<string, unknown>;
-	try {
-		raw = JSON.parse(text) as Record<string, unknown>;
-	} catch {
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: 200 };
+	const resolution = await resolveOnce(cleaned, job);
+	if (resolution.actor) {
+		// The coalesced job may have resolved the key for a concurrent caller's
+		// keyId; the cached document carries the full `raw` document, so
+		// re-resolution is a memory-only step.
+		return { ...resolution, actor: withResolvedKey(resolution.actor, keyId) };
 	}
-	if (typeof raw.id !== 'string' || hostOf(raw.id) !== hostOf(cleaned)) {
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: 200 };
-	}
-	const actor = toRemoteActor(raw, keyId);
-	if (!actor) {
-		await env.CACHE.put(failureKey, '1', { expirationTtl: ACTOR_FAILURE_TTL_SECONDS });
-		return { actor: null, status: 200 };
-	}
-	await env.CACHE.put(cacheKey, JSON.stringify(actor), { expirationTtl: ACTOR_CACHE_TTL_SECONDS });
-	await env.CACHE.delete(failureKey);
-	return { actor, status: 200 };
+	return resolution;
 }
 
 /** Resolves an actor document, discarding the fetch status. */
@@ -353,9 +523,13 @@ export async function fetchRemoteActor(
 export async function forceRefreshActor(env: Env, config: RelayConfig, identity: RelayIdentity, actorUrl: string, keyId?: string): Promise<ActorResolution> {
 	const cleaned = stripFragment(actorUrl);
 	if (!cleaned || hostOf(cleaned) === config.domain) return { actor: null, status: 0 };
-	const throttleKey = `actor-refresh:${cleaned}`;
-	if (await env.CACHE.get(throttleKey)) return { actor: null, status: 0 };
-	await env.CACHE.put(throttleKey, '1', { expirationTtl: ACTOR_CACHE_TTL_SECONDS });
+	// Per-isolate throttle: a failing signature cannot cause a fetch on every
+	// request, and the state no longer costs a KV read/write pair.
+	const now = Date.now();
+	const last = refreshThrottle.get(cleaned);
+	if (last !== undefined && now - last < ACTOR_REFRESH_THROTTLE_MS) return { actor: null, status: 0 };
+	if (refreshThrottle.size > ACTOR_FAILURE_CACHE_MAX_ENTRIES) refreshThrottle.clear();
+	refreshThrottle.set(cleaned, now);
 	return resolveRemoteActor(env, config, identity, cleaned, keyId, { forceRefresh: true });
 }
 

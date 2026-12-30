@@ -62,7 +62,7 @@ It implements the same federation model as the Go [Activity-Relay](https://githu
 | Binding | Product | Purpose |
 | --- | --- | --- |
 | `DB` | D1 | Relay identity, subscribers, followers, pending requests, upstream peer relays, publishers, blocked/limited domains, receiver health, queued payloads, nonces, capability evidence. |
-| `CACHE` | KV | Remote actor documents (5 min) and negative lookup cache. |
+| `CACHE` | KV | Shared remote actor documents (5 min) and the negative lookup marker (60 s); both are fronted by a per-isolate in-memory tier (5 min / 60 s) so the hot verification path does not touch KV. |
 | `DELIVERY_QUEUE` | Queues | One message per fan-out target plus a dead-letter queue. |
 | `ASSETS` | Static assets | Landing page, logo, banner. |
 
@@ -265,7 +265,7 @@ Receiver health (`last_success_at`, `last_failure_at`, `consecutive_failures`, `
 
 1. Body is read with a hard `MAX_ACTIVITY_BYTES` limit.
 2. The signature profile is selected by the presence of `Signature-Input`: RFC 9421 or legacy.
-3. The signer actor is resolved through KV or a **signed** remote `GET`; signature, digest and `Date`/`created` windows are verified. When the key is missing or the signature fails, the actor is re-fetched once (throttled) to pick up key rotation and recover from stale cache entries.
+3. The signer actor is resolved through the two-tier actor cache or a **signed** remote `GET`; signature, digest and `Date`/`created` windows are verified. When the key is missing or the signature fails, the actor is re-fetched once (throttled in memory) to pick up key rotation and recover from a stale negative entry.
 4. Actor/key host binding is enforced: the signature key, the activity actor and the actor document must share a hostname (canonical URL equality for RFC 9421).
 5. RFC 9421 nonces are reserved in D1 **after** cryptographic verification, so replays are rejected without allowing unsigned traffic to consume nonces. Members tagged `activitypub` are preferred; untagged members are accepted so Mastodon's minimal fallback signature verifies.
 6. The activity is dispatched by audience:

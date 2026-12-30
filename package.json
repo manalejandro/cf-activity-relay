@@ -16,8 +16,8 @@
 		"test:watch": "vitest",
 		"typecheck": "tsc --noEmit",
 		"cf-typegen": "wrangler types",
-		"db:migrate": "wrangler d1 execute cf-activity-relay-db --remote --file=src/db/schema.sql",
-		"db:migrate:local": "wrangler d1 execute cf-activity-relay-db --local --file=src/db/schema.sql"
+		"db:migrate": "wrangler d1 execute cf-activity-relayap-db --remote --file=src/db/schema.sql",
+		"db:migrate:local": "wrangler d1 execute cf-activity-relayap-db --local --file=src/db/schema.sql"
 	},
 	"devDependencies": {
 		"@cloudflare/vitest-plugin": "^1.0.0",

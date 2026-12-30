@@ -6,11 +6,11 @@ interface __BaseEnv_Env {
 	DB: D1Database;
 	DELIVERY_QUEUE: Queue;
 	ASSETS: Fetcher;
-	RELAY_DOMAIN: "relay.manalejandro.com";
-	RELAY_SERVICENAME: "manalejandro Relay";
+	RELAY_DOMAIN: "relayap.com";
+	RELAY_SERVICENAME: "Relay ActivityPub";
 	RELAY_SUMMARY: "A public ActivityPub relay for the fediverse, running on Cloudflare Workers.";
-	RELAY_ICON: "https://relay.manalejandro.com/logo.png";
-	RELAY_IMAGE: "https://relay.manalejandro.com/banner.png";
+	RELAY_ICON: "https://relayap.com/logo.png";
+	RELAY_IMAGE: "https://relayap.com/banner.png";
 	PUBLIC_ADDRESS_DISTRIBUTION_POLICY: "explicit_public_only";
 	OUTBOUND_SIGNATURE_PROFILE: "dual";
 	PERSON_ONLY: "false";
