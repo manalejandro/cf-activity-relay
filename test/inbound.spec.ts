@@ -273,10 +273,7 @@ describe('inbound inbox processing', () => {
 		expect(response.status).toBe(400);
 	});
 
-	it('relays a public Delete as a relay-authored Announce', async () => {
-		// Mirrors the reference `relay_activity_wrapper_test.go` case: an
-		// unsigned public Delete is wrapped in a relay-signed Announce that
-		// targets the relay followers, and the source body is never forwarded.
+	it.each([false, true])('handles public Delete without announcing its target (LD proof: %s)', async (withProof) => {
 		stubFederation();
 		await env.DB.prepare(
 			`INSERT INTO subscribers (domain, inbox_url, activity_id, actor_id, created_at) VALUES (?, ?, ?, ?, ?)
@@ -287,26 +284,20 @@ describe('inbound inbox processing', () => {
 
 		const body = JSON.stringify({
 			'@context': 'https://www.w3.org/ns/activitystreams',
-			id: 'https://remote.example/activities/delete-1',
+			id: `https://remote.example/activities/delete-${withProof}`,
 			type: 'Delete',
 			actor: REMOTE_ACTOR,
 			to: [PUBLIC_ADDRESS],
-			object: { id: 'https://remote.example/notes/3', type: 'Tombstone' },
+			object: { id: `https://remote.example/notes/deleted-${withProof}`, type: 'Tombstone' },
+			...(withProof ? { signature: { type: 'RsaSignature2017', creator: REMOTE_KEY, created: '2026-10-28T00:00:00Z', signatureValue: 'c2lnbmF0dXJl' } } : {}),
 		});
 		const signed = await signLegacyRequest({ method: 'POST', url: `${RELAY}/inbox`, body, privateKeyPem, keyId: REMOTE_KEY });
 		const response = await SELF.fetch(`${RELAY}/inbox`, { method: 'POST', headers: signed, body });
 		expect(response.status).toBe(202);
 
-		const payload = await env.DB.prepare('SELECT body FROM activity_payloads WHERE body LIKE ? ORDER BY created_at DESC LIMIT 1')
-			.bind('%notes/3%')
-			.first<{ body: string }>();
-		expect(payload).toBeTruthy();
-		const announce = JSON.parse(payload?.body ?? '{}') as Record<string, unknown>;
-		expect(announce.type).toBe('Announce');
-		expect(announce.actor).toBe(`${RELAY}/actor`);
-		expect(announce.object).toBe('https://remote.example/notes/3');
-		expect(announce.to).toEqual([`${RELAY}/actor/followers`]);
-		expect(payload?.body).not.toContain('Tombstone');
+		const payloads = await env.DB.prepare('SELECT body FROM activity_payloads WHERE body LIKE ?')
+			.bind(`%notes/deleted-${withProof}%`).all<{ body: string }>();
+		expect(payloads.results.map((payload) => payload.body)).toEqual(withProof ? [body] : []);
 
 		const { flushBuffers } = await import('../src/store/repo');
 		await flushBuffers(env.DB, true);

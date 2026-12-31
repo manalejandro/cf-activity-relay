@@ -30,6 +30,12 @@ function stubFederation(): ReturnType<typeof vi.fn> {
 	let flakyCalls = 0;
 	const mock = vi.fn(async (input: RequestInfo | URL) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+		const terminal = /\/notes\/terminal-(?:announce|create)-(401|403|410|200)$/.exec(url);
+		if (terminal) {
+			const status = Number(terminal[1]);
+			if (status !== 200) return new Response('unavailable', { status });
+			return Response.json({ id: url, type: 'Tombstone', attributedTo: ORIGIN_ACTOR, to: [PUBLIC_ADDRESS] });
+		}
 		// Origin edge caches can 404 a brand new object: fail twice, then serve.
 		if (url === FLAKY_NOTE) {
 			flakyCalls += 1;
@@ -368,6 +374,27 @@ describe('relay-to-relay peering', () => {
 		const entry = await env.DB.prepare('SELECT reason FROM inbound_log ORDER BY id DESC LIMIT 1').first<{ reason: string }>();
 		expect(entry?.reason).toBe('referenced-unfetchable');
 	}, 15000);
+
+	it.each([401, 403, 410, 200])('does not retry or announce terminal origin status %s', async (status) => {
+		const mock = stubFederation();
+		for (const mode of ['announce', 'create']) {
+			const target = `https://origin.example/notes/terminal-${mode}-${status}`;
+			const body = JSON.stringify({
+				'@context': 'https://www.w3.org/ns/activitystreams',
+				id: `https://peer.example/activities/terminal-${mode}-${status}`,
+				type: mode === 'announce' ? 'Announce' : 'Create',
+				actor: mode === 'announce' ? PEER_ACTOR : ORIGIN_ACTOR,
+				object: mode === 'announce' ? target : { id: target, type: 'Note', attributedTo: ORIGIN_ACTOR },
+				to: mode === 'announce' ? [`${PEER_ACTOR}/followers`] : [PUBLIC_ADDRESS],
+			});
+			const signed = await signLegacyRequest({ method: 'POST', url: `${RELAY}/inbox`, body, privateKeyPem, keyId: PEER_KEY });
+			const response = await SELF.fetch(`${RELAY}/inbox`, { method: 'POST', headers: signed, body });
+			expect(response.status).toBe(202);
+			expect(mock.mock.calls.filter(([input]) => input === target)).toHaveLength(1);
+			const payload = await env.DB.prepare('SELECT body FROM activity_payloads WHERE body LIKE ?').bind(`%notes/terminal-${mode}-${status}%`).first();
+			expect(payload).toBeFalsy();
+		}
+	});
 
 	it('drops the peering and notifies the peer on unsubscribe', async () => {
 		stubFederation();

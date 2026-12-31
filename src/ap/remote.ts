@@ -534,31 +534,33 @@ export async function forceRefreshActor(env: Env, config: RelayConfig, identity:
 }
 
 /** Fetches an arbitrary ActivityPub JSON document with a signed GET. */
-export async function fetchRemoteJson(env: Env, config: RelayConfig, identity: RelayIdentity, url: string): Promise<Record<string, unknown> | null> {
+export async function fetchRemoteJson(env: Env, config: RelayConfig, identity: RelayIdentity, url: string): Promise<{ document: Record<string, unknown> | null; retryable: boolean }>  {
 	const parsed = parseHttpUrl(url);
-	if (!parsed || isPrivateHost(parsed.hostname)) return null;
+	if (!parsed || isPrivateHost(parsed.hostname)) return { document: null, retryable: false };
 	// Never subrequest the relay's own hostname; see `fetchRemoteActor`.
-	if (hostOf(url) === config.domain) return null;
+	if (hostOf(url) === config.domain) return { document: null, retryable: false };
 	try {
-		const { response } = await signedFetch(env, config, identity, url, { method: 'GET', scope: 'fetch' });
+		const { response, profile } = await signedFetch(env, config, identity, url, { method: 'GET', scope: 'fetch' });
 		if (!response.ok) {
 			const snippet = ((await readTextBounded(response, MAX_ERROR_BODY_BYTES)) ?? '').slice(0, 200);
-			console.warn('remote json fetch rejected', { host: hostOf(url), url, status: response.status, body: snippet });
-			return null;
+			const details = { host: hostOf(url), url, status: response.status, profile, body: snippet };
+			if (response.status === 404 || response.status === 410) console.info('remote json unavailable', details);
+			else console.warn('remote json fetch rejected', details);
+			return { document: null, retryable: response.status === 404 || response.status === 408 || response.status >= 500 };
 		}
 		const text = await readTextBounded(response, MAX_REMOTE_DOCUMENT_BYTES);
-		if (text === null) return null;
+		if (text === null) return { document: null, retryable: false };
 		let raw: unknown;
 		try {
 			raw = JSON.parse(text);
 		} catch {
 			console.warn('remote json parse failed', { host: hostOf(url) });
-			return null;
+			return { document: null, retryable: false };
 		}
-		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-		return raw as Record<string, unknown>;
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { document: null, retryable: false };
+		return { document: raw as Record<string, unknown>, retryable: false };
 	} catch (error) {
 		console.warn('remote json fetch failed', { host: hostOf(url), error: error instanceof Error ? error.message : String(error) });
-		return null;
+		return { document: null, retryable: false };
 	}
 }

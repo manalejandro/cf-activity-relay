@@ -407,6 +407,12 @@ async function executeRelayActivity(ctx: InboundContext): Promise<InboundRespons
 		await enqueueToSubscribers(ctx.env, ctx.config, ctx.body, [sourceDomain]);
 	}
 
+	// A Delete is not an announcement of live content. The original notice
+	// can travel only with its transferable proof, not by dereferencing its target.
+	if (ctx.activity.type === 'Delete') {
+		return { status: 202, reason: preserveOriginal ? 'forwarded-delete' : 'delete-no-transferable-proof' };
+	}
+
 	const announcedObject = objectId(ctx.activity.object);
 	if (!announcedObject) {
 		// An unsigned source activity cannot be forwarded under the relay's
@@ -464,9 +470,15 @@ async function fetchReferencedObject(
 ): Promise<Record<string, unknown> | null> {
 	const delays = [1000, 2000];
 	for (let attempt = 0; ; attempt += 1) {
-		const doc = await fetchRemoteJson(env, config, identity, url);
-		if (doc) return doc;
-		if (attempt >= delays.length) return null;
+		const { document, retryable } = await fetchRemoteJson(env, config, identity, url);
+		if (document) {
+			if (document.type === 'Tombstone' || document.type === 'Delete') return null;
+			if ((document.type === 'Create' || document.type === 'Update') && isEmbeddedObject(document.object)) {
+				if ((document.object as Record<string, unknown>).type === 'Tombstone') return null;
+			}
+			return document;
+		}
+		if (!retryable || attempt >= delays.length) return null;
 		await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
 	}
 }
